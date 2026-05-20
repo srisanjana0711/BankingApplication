@@ -1,0 +1,152 @@
+rules_version = '2';
+service cloud.firestore {
+  // ──────────────────────────────────────────────────────────
+  // PRIVATE DATABASE (SRI BANK) - Each bank's internal data
+  // ──────────────────────────────────────────────────────────
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuth() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuth() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isUser(uid) {
+      return isAuth() && request.auth.uid == uid;
+    }
+
+    function isOwnData(userId) {
+      return isAuth() && request.auth.uid == userId;
+    }
+
+    // ── USERS Collection ──────────────────────────────────────
+    // Users can read/write their own profile
+    // Admins can read all, write all
+    // Protect kycStatus, role, status fields (admin-only writes)
+    match /users/{userId} {
+      allow read: if isAuth() && (isUser(userId) || isAdmin());
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (
+        isUser(userId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'status', 'kycStatus'])
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ── ACCOUNTS Collection ──────────────────────────────────────
+    // Users can read accounts belonging to them
+    // Admins can read/write all
+    // Accounts can only be created AFTER KYC approval (rule: kycStatus must be 'approved')
+    match /accounts/{accountId} {
+      allow read: if isAuth() && (
+        isAdmin() ||
+        isOwnData(resource.data.userId)
+      );
+      allow create: if isAdmin() && (
+        // Ensure user is KYC approved before account creation
+        get(/databases/$(database)/documents/users/$(request.resource.data.userId)).data.kycStatus == 'approved'
+      );
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ── KYC DOCUMENTS Collection ──────────────────────────────────────
+    // Users can read their own KYC documents
+    // Users can create KYC documents for themselves
+    // Only admins can update status/remarks/reviewerId
+    match /kycDocuments/{documentId} {
+      allow read: if isAuth() && (
+        isAdmin() ||
+        isOwnData(resource.data.userId)
+      );
+      allow create: if isAuth() && isOwnData(request.resource.data.userId);
+      allow update: if isAdmin() && (
+        // Admin can only update: status, remarks, reviewerId, reviewedAt
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId', 'documentType', 'documentNumber', 'fileUrl', 'uploadedAt'])
+      );
+      allow delete: if isAdmin();
+    }
+
+    // ── TRANSACTIONS Collection ──────────────────────────────────────
+    // Users can read transactions where they are sender or recipient
+    // Admins can read all
+    // Only system can create/update (not exposed via REST, backend-only)
+    match /transactions/{transactionId} {
+      allow read: if isAuth() && (
+        isAdmin() ||
+        isOwnData(resource.data.fromAccountId) ||
+        isOwnData(resource.data.toAccountId)
+      );
+      allow create, update, delete: if false;
+    }
+
+    // ── RBI RULES Collection ──────────────────────────────────────
+    // All users can read current rules (needed for client-side validation)
+    // Only admins can update
+    match /rbiRules/{document=**} {
+      allow read: if isAuth();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ── SYSTEM/METADATA Collection ──────────────────────────────────────
+    // All users can read metadata (bank info)
+    // Only admins can update
+    match /system/{document=**} {
+      allow read: if isAuth();
+      allow create, update, delete: if isAdmin();
+    }
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // HUB DATABASE (Shared Network) - Inter-bank transfers
+  // ──────────────────────────────────────────────────────────
+  match /databases/{database}/documents {
+
+    // ── BANKS Collection ──────────────────────────────────────
+    // All authenticated users can read banks list (needed for transfer routing)
+    // Only hub admin can write (bank registration/updates)
+    match /banks/{bankId} {
+      allow read: if isAuth();
+      allow create, update, delete: if isAuth() && (
+        // TODO: Check if user is hub admin (from hub admin list)
+        // For now, restrict to email-based service accounts
+        request.auth.email in [
+          'admin@hub.sribank.com',
+          'hub-admin@sribank.com'
+        ] ||
+        // Also allow any bank admin from their own database
+        get(/databases/[bank_db]/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    // ── INTERBANK TRANSFERS Collection ──────────────────────────────────────
+    // Banks can read their own transfers (incoming + outgoing)
+    // Banks can create transfers (outgoing)
+    // Hub admin can read all
+    match /interbank_transfers/{transferId} {
+      allow read: if isAuth() && (
+        // Hub admin can read all
+        request.auth.email in ['admin@hub.sribank.com', 'hub-admin@sribank.com'] ||
+        // Banks can read transfers where they are sender or receiver
+        request.auth.email == get(/databases/[bank_db]/documents/banks/$(resource.data.fromBankId)).data.admin_email ||
+        request.auth.email == get(/databases/[bank_db]/documents/banks/$(resource.data.toBankId)).data.admin_email
+      );
+
+      allow create: if isAuth() && (
+        // Only bank services (via their service account) can create
+        request.auth.email != null &&
+        (
+          request.auth.email.matches('.*@sri\\.com') ||
+          request.auth.email.matches('.*@bank\\..*')
+        )
+      );
+
+      // Only hub admin can update status (settle/fail transfers)
+      allow update: if request.auth.email in ['admin@hub.sribank.com', 'hub-admin@sribank.com'];
+      allow delete: if false;
+    }
+  }
+}
